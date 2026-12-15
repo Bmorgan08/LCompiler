@@ -2563,6 +2563,23 @@ main() {
       source: `struct Counter {\n    var count: int;\n    var xs: int[];\n    fn bump() {\n        this.count++;\n        this.xs[0]--;\n    }\n}\nstruct Outer {\n    var c: Counter;\n}\n` +
               main(`var c = Counter { count: 1, xs: [10, 20] };\n c.bump();\n c.count++;\n c.xs[1]++;\n print(c.count);\n print(c.xs[0]);\n print(c.xs[1]);\n var o = Outer { c: Counter { count: 5, xs: [] } };\n o.c.count--;\n print(o.c.count);\n var a = [1, 2];\n a[0]++;\n print(a[0]);`),
       expected: "3\n9\n21\n4\n2" },
+    // closures inside containers: replacing, removing, and storing a value back where it came from
+    // (the new value must be retained before the old one is released)
+    { name: "closures: in a map, overwritten and removed", memcheck: true, leaks: true,
+      source: `fn adder(int k): fn(int): int {\n    fn add(int x): int {\n        return x + k;\n    }\n    return add;\n}\n` + main(`var map<string, fn(int): int> m = {};\n m["a"] = adder(1);\n m["b"] = adder(2);\n m["a"] = adder(10);\n print(m["a"](1));\n m.remove("b");\n var f = m["a"];\n print(f(0));`),
+      expected: "11\n10" },
+    { name: "closures: in fields of structs in an array, overwritten", memcheck: true, leaks: true,
+      source: `fn adder(int k): fn(int): int {\n    fn add(int x): int {\n        return x + k;\n    }\n    return add;\n}\n` + `struct S {\n    var f: fn(int): int;\n}\n` + main(`var ss = [S { f: adder(1) }, S { f: adder(2) }];\n ss[0] = S { f: adder(5) };\n print(ss[0].f(1));\n ss[1].f = adder(7);\n print(ss[1].f(1));`),
+      expected: "6\n8" },
+    { name: "closures: an array element stored back into itself, directly and through a copy", memcheck: true, leaks: true,
+      source: `fn adder(int k): fn(int): int {\n    fn add(int x): int {\n        return x + k;\n    }\n    return add;\n}\n` + main(`var cbs = [adder(1), adder(2)];\n cbs[0] = cbs[0];\n print(cbs[0](1));\n var fn(int): int f = cbs[0];\n cbs[0] = f;\n print(cbs[0](1));\n print(f(1));\n cbs[1] = f;\n print(cbs[1](5));`),
+      expected: "2\n2\n2\n6" },
+    { name: "closures: a field and a map value stored back into themselves", memcheck: true, leaks: true,
+      source: `fn adder(int k): fn(int): int {\n    fn add(int x): int {\n        return x + k;\n    }\n    return add;\n}\n` + `struct S {\n    var f: fn(int): int;\n}\n` + main(`var s = S { f: adder(3) };\n s.f = s.f;\n print(s.f(1));\n var g = s.f;\n s.f = g;\n print(g(0));\n var map<string, fn(int): int> m = {};\n m["a"] = adder(4);\n m["a"] = m["a"];\n var h = m["a"];\n m["a"] = h;\n print(m["a"](1));\n var k = adder(6);\n k = k;\n print(k(1));`),
+      expected: "4\n3\n5\n7" },
+    { name: "borrow: a three-step borrow chain across loop iterations is caught",
+      source: `struct B {\n    var xs: int[];\n}\n` + main(`var B a = B { xs: [1] };\n var int[] c = [0];\n var int[] b = [0];\n for (var int i = 0; i < 3; i++) {\n print(c[0]);\n c = b;\n b = a.xs;\n a.xs = [i + 5];\n }`),
+      shouldError: true, errorMatch: /c refers to b's value, which may have been freed when b was reassigned[\s\S]*b refers to a's value, which may have been freed when a had part of it replaced/ },
 ];
 
 runSuite("Language tests", tests);
