@@ -435,6 +435,57 @@ module.exports = {
                "'=' in an if/while/for/match condition; a ';' inside unclosed brackets is \"Expected ')' before ';'\" with a 'did you mean for?' hint; " +
                "a missing value after '=' is reported at the declaration; parseWhole() adds the expression's position to errors that had none.",
     },
+    B72: {
+        title: "A function that ends without a return statement never freed its locals",
+        cause: "Optimize.ts insertFrees - frees are placed before each ret; a function whose body falls off its end has no ret (only leave), " +
+               "so its heap locals (a string built in a void function, say) leaked. Found while adding closures (a closure made in such a function leaked).",
+        fixed: "IR.ts genFunction emits `ret 0` (what a bare `return;` does) when the body doesn't end in a return, so the usual frees run.",
+    },
+    B73: {
+        title: "A mistake in a struct field (or a missing token at the end of the file) crashed the compiler with no position",
+        cause: "Parser.ts parseStruct read a field as `var name : type` by position without checking any token, so `var items: [int];` left the parser out of step; " +
+               "the top-level loop silently skipped tokens it didn't know, so the rest of the file (main included) vanished, or eat() ran out of tokens and " +
+               "crashed with \"Cannot read properties of undefined (reading 'value')\".",
+        fixed: "Parser.ts: fields are read with parseDeclHead and checked (type, ';' or '=' default), with a position on every error; an unknown token at the " +
+               "top level is an error; eat() at the end of the tokens reports 'Unexpected end of file' at the last token.",
+    },
+    B74: {
+        title: "A program with no main() failed with a linker error",
+        cause: "Main.ts never checked for main; ld reported undefined reference to `main`.",
+        fixed: "Main.ts: 'No main() function' compile error (not with --check, which the editor runs on library files, nor --kernel, which needs kernel_main).",
+    },
+    B75: {
+        title: "Struct fields only took `var name: type`, locals only `var type name`",
+        cause: "Parser.ts parseStruct and the var statement each read one order: `var int x;` in a struct and `var x: int = 5;` in a function were errors.",
+        fixed: "Parser.ts parseDeclHead reads either order; fields, locals and globals all use it.",
+    },
+    B76: {
+        title: "A function value in a field, tuple element or array element couldn't be called directly",
+        cause: "Parser.ts only parsed a call after a plain name: `this.callback(x)` became a method call ('Unknown method'), and in `pair.0(4)` the '(4)' " +
+               "was left over (print(pair.0(4)) saw two arguments).",
+        fixed: "Parser.ts: '(' after any expression is a CallExpr (pair.0(x), fs[i](x), make(1)(2)); x.f(...) where f is a fn-typed field and no struct " +
+               "has a method f is rewritten to a CallExpr on the field. Validate.ts checks it like a call through a variable (an unknown callee); IR.ts " +
+               "calls through the value in a temp (call_indirect); Optimize.ts counts call_indirect's target as a use.",
+    },
+    B77: {
+        title: "print of a bool printed 1 / 0",
+        cause: "Bools are ints in the IR, and print only knew ints, floats and strings.",
+        fixed: "Validate.ts marks print(b) when b is a bool; IR.ts calls print_bool, which Emitter.ts prints as true / false.",
+    },
+    B78: {
+        title: "++ and -- only worked on a plain variable",
+        cause: "Parser.ts parseStatement only turned `name++` into an assignment: `this.count++` and `a[i]--` were 'Unexpected ++'.",
+        fixed: "Parser.ts: `target++` on a field or element is parsed like `target += 1`.",
+    },
+    B79: {
+        title: "An array of function values is treated as a function value (leaked, and its header written to)",
+        cause: "IR.ts typeOf gives [f, g] the type `fn(int):int[]`, which reads as a function returning int[]; isFnT then treats the array as a " +
+               "function value, so VarDecl emits fn_retain on it (bumping a refcount at offset 8 of the array) and it is released, not freed, at the end. " +
+               "There is no type syntax for an array of functions yet.",
+        fixed: "An array of functions is written (fn(int): int)[] (Parser.ts parseTypeAnnotation; (fn(int): int) alone is just the function type). " +
+               "Scope.ts arrayTypeOf builds that type for [f, g] (IR.ts typeOf, Validate.ts inferType) and arrayElemType unwraps it for every element " +
+               "type (IR.ts elemT, Validate.ts elemOf, Emitter.ts free routines). Optimize.ts owns a function value popped or removed from an array.",
+    },
     S1: {
         title: "math_sqrt is inaccurate for large and tiny inputs",
         cause: "stdlib/math.l math_sqrt - a fixed 20 Newton iterations from x/2 is not enough to converge far from 1 (sqrt(1e12) gives 1030620).",

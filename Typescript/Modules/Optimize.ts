@@ -170,7 +170,8 @@ export function copyProp(IR: IR[]): IR[] {
     const nonOperands = new Set(["op", "dst", "name", "target", "fn", "structName", "methodName", "implName", "text", "type"]);
     IR.forEach((instr, idx) => {
         for (const [key, val] of Object.entries(instr)) {
-            if (nonOperands.has(key)) continue;
+            // a call_indirect's target is the function value it reads (a jump's is a label)
+            if (nonOperands.has(key) && !(key === "target" && instr.op === "call_indirect")) continue;
             if (typeof val === "string") lastUse.set(val, idx);
             else if (Array.isArray(val)) val.forEach(v => { if (typeof v === "string") lastUse.set(v, idx); });
         }
@@ -348,8 +349,12 @@ export function insertFrees(ir: IR[]): IR[] {
                 if (fi.op === "vtable_call" && (fi.returns_string || fi.returns_heap)) return fi.dst;
                 if (fi.op === "call_indirect" && (fi.returns_string || fi.returns_heap)) return fi.dst;
                 if (fi.op === "map_new" || fi.op === "map_keys") return fi.dst;
+                // function values: each holds a reference, released when its owner is done (Closure.ts)
+                if (fi.op === "closure_new" || fi.op === "fn_retain") return fi.dst;
+                if (fi.op === "func_addr" && !fi.raw && fi.type) return fi.dst;
+                if ((fi.op === "call" || fi.op === "call_indirect" || fi.op === "vtable_call") && fi.dst && fi.returns_fn) return fi.dst;
                 // a popped/removed element now belongs to whoever took it
-                if ((fi.op === "array_pop" || fi.op === "array_remove") && isHeapT(fi.elemType)) return fi.dst;
+                if ((fi.op === "array_pop" || fi.op === "array_remove") && (isHeapT(fi.elemType) || !!fi.elemType?.startsWith("fn("))) return fi.dst;
                 return null;
             }
 
@@ -361,6 +366,8 @@ export function insertFrees(ir: IR[]): IR[] {
                 if ((fi.op === "call" || fi.op === "vtable_call" || fi.op === "call_indirect") && fi.returns_heap) return fi.retType;
                 if (fi.op === "array_pop" || fi.op === "array_remove") return fi.elemType;
                 if (fi.op === "map_new" || fi.op === "map_keys") return fi.type;
+                if (fi.op === "closure_new" || fi.op === "fn_retain" || fi.op === "func_addr") return fi.type;
+                if ((fi.op === "call" || fi.op === "call_indirect" || fi.op === "vtable_call") && fi.returns_fn) return fi.retType;
                 return undefined;
             }
 
@@ -472,7 +479,7 @@ export function insertFrees(ir: IR[]): IR[] {
                     }
                     // array_store transfers ownership of src into the array — don't free src separately
                     // push/insert move the value into the array, like a store (nothing is overwritten)
-                    if (fi.op === "array_push" || fi.op === "array_insert" || fi.op === "map_set") {
+                    if (fi.op === "array_push" || fi.op === "array_insert" || fi.op === "map_set" || fi.op === "env_store") {
                         const holder = heldBy.get(fi.src);
                         varScope.delete(fi.src);
                         if (holder) varScope.delete(holder);
@@ -506,9 +513,15 @@ export function insertFrees(ir: IR[]): IR[] {
             for (const fi of fnInstrs) {
                 if (fi.op === "mov") movForward.set(fi.src, fi.dst);
             }
+            // a number is nobody's; movs can form a cycle (a loop's variables copied back and forth)
             function resolveOwner(name: string): string {
+                if (/^-?\d+$/.test(name)) return name;
                 let cur = name;
-                while (movForward.has(cur)) cur = movForward.get(cur)!;
+                const seen = new Set<string>([cur]);
+                while (movForward.has(cur) && !seen.has(movForward.get(cur)!)) {
+                    cur = movForward.get(cur)!;
+                    seen.add(cur);
+                }
                 return cur;
             }
 

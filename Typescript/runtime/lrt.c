@@ -209,3 +209,64 @@ void lrt_map_free(LMap *m, free_fn val_free) {
     free(m->keys); free(m->vals); free(m->used);
     free(m);
 }
+
+// ── Closures ──
+//
+// A function value is a pointer to an LFn. A top-level function's is static (refs -1: never
+// freed). An inner function used as a value gets a new one holding its outer function's
+// environment: the variables the inner functions share. Both are reference counted; the compiler
+// takes a reference wherever a function value is copied and releases it when its owner is done.
+
+typedef struct {
+    int64_t refs;
+    int64_t slots;
+    int64_t strings;   // bit i: slot i holds a string (freed with the environment)
+    int64_t fns;       // bit i: slot i holds a function value (released with it)
+    int64_t slot[];
+} LEnv;
+
+typedef struct {
+    void *code;
+    int64_t refs;
+    LEnv *env;
+} LFn;
+
+void lrt_fn_release(LFn *f);
+
+LEnv *lrt_env_new(int64_t slots, int64_t strings, int64_t fns) {
+    LEnv *e = malloc(sizeof(LEnv) + (size_t)slots * 8);
+    if (!e) lrt_fail("Error: out of memory\n");
+    e->refs = 1;
+    e->slots = slots;
+    e->strings = strings;
+    e->fns = fns;
+    for (int64_t i = 0; i < slots; i++) e->slot[i] = 0;
+    return e;
+}
+
+void lrt_env_release(LEnv *e) {
+    if (!e || --e->refs > 0) return;
+    for (int64_t i = 0; i < e->slots; i++) {
+        if ((e->strings >> i) & 1) free((void *)e->slot[i]);
+        if ((e->fns >> i) & 1) lrt_fn_release((LFn *)e->slot[i]);
+    }
+    free(e);
+}
+
+LFn *lrt_closure_new(void *code, LEnv *env) {
+    LFn *f = malloc(sizeof(LFn));
+    if (!f) lrt_fail("Error: out of memory\n");
+    f->code = code;
+    f->refs = 1;
+    f->env = env;
+    env->refs++;
+    return f;
+}
+
+void lrt_fn_release(LFn *f) {
+    if (!f || f->refs < 0) return;
+    if (--f->refs == 0) {
+        lrt_env_release(f->env);
+        free(f);
+    }
+}

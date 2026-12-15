@@ -47,6 +47,8 @@ type NodeType =
     | "LenExpr"         // base.len() where base is any expression
     | "SliceExpr"       // base[a..b] where base is any expression
     | "MethodCall"      // base.method(args) where base is any expression
+    | "CallExpr"        // callee(args) where callee is any expression holding a function value
+                        // (pair.0(x), fs[i](x), this.callback(x)); value is the callee as written
     | "None"            // the `none` literal: an empty string/array/struct field
     | "MapLiteral"      // {} or { k1: v1, k2: v2 } — children are k1, v1, k2, v2, ...
     | "Tuple"
@@ -64,6 +66,7 @@ type NodeType =
 
 export interface Node {
     type: NodeType;
+    printBool?: boolean;   // print(b) of a bool: prints true / false (set by Validate.ts)
     value?: string;
     varType?: Ltype;
     children: Node[];
@@ -88,8 +91,15 @@ const BASIC_TYPES = ["int", "string", "bool", "float", "char", "void", "unknown"
 
 function peek(t: Token[]): string { return t[0]?.value ?? ""; }
 function peekTok(t: Token[]): Token | undefined { return t[0]; }
-function eat(t: Token[]): string { return t.shift()!.value; }
-function eatTok(t: Token[]): Token { return t.shift()!; }
+// the last token read, so running out of tokens can say where
+let lastTok: Token | undefined;
+function eat(t: Token[]): string { return eatTok(t).value; }
+function eatTok(t: Token[]): Token {
+    const tok = t.shift();
+    if (!tok) err(`Unexpected end of file`, lastTok);
+    lastTok = tok;
+    return tok;
+}
 
 function pos(t: Token[]): { line: number; col: number } {
     return t[0] ? { line: t[0].line, col: t[0].col } : { line: 0, col: 0 };
@@ -149,6 +159,10 @@ function parseExpression(tokens: Token[]): Node {
                 } else {
                     base = { type: "FieldAccess", value: member, children: [base], line: p.line, col: p.col };
                 }
+            } else if (p?.value === "(") {
+                // a call through any expression: pair.0(4), fs[i](x), make(1)(2)
+                eat(tokens);
+                base = { type: "CallExpr", value: describeCallee(base), children: [base, ...callArgs()], line: p.line, col: p.col };
             } else {
                 return base;
             }
@@ -162,7 +176,7 @@ function parseExpression(tokens: Token[]): Node {
     }
 
     function primaryBase(): Node {
-        const tok = eatTok(tokens);
+        const tok = tokens.shift();
         if (!tok) throw new Error("Unexpected end of input");
         const t = tok.value;
 
@@ -511,8 +525,15 @@ function parseTypeAnnotation(tokens: Token[]): Ltype | undefined {
             if (peek(tokens) === ",") eat(tokens);
         }
         eat(tokens);
+        const hasArray = peek(tokens) === "[" && tokens[1]?.value === "]";
+        // (fn(int): int)[] is an array of functions; (fn(int): int) alone is just the function type
+        if (elems.length === 1 && elems[0].startsWith("fn(")) {
+            if (!hasArray) return elems[0] as Ltype;
+            eat(tokens); eat(tokens);
+            return `(${elems[0]})[]` as Ltype;
+        }
         let t = `(${elems.join(",")})`;
-        if (peek(tokens) === "[" && tokens[1]?.value === "]") { eat(tokens); eat(tokens); t += "[]"; }
+        if (hasArray) { eat(tokens); eat(tokens); t += "[]"; }
         return t as Ltype;
     }
     if (BASIC_TYPES.includes(next)) {
@@ -539,6 +560,70 @@ function parseTypeAnnotation(tokens: Token[]): Ltype | undefined {
         return next as Ltype;
     }
     return undefined;
+}
+
+// how a called expression reads in an error message: pair.0, fs[...], make(...)
+function describeCallee(n: Node): string {
+    switch (n.type) {
+        case "Identifier": return n.value!;
+        case "This": return "this";
+        case "FieldAccess": case "TupleAccess": return `${describeCallee(n.children[0])}.${n.value}`;
+        case "IndexExpr": return `${describeCallee(n.children[0])}[...]`;
+        case "ArrayAccess": return `${n.value}[...]`;
+        case "Call": case "CallExpr": case "MethodCall": return `${n.type === "MethodCall" ? describeCallee(n.children[0]) + "." : ""}${n.type === "CallExpr" ? describeCallee(n.children[0]) : n.value}(...)`;
+        default: return "expression";
+    }
+}
+
+// x.f(args) where f is a struct field holding a function (and no struct has a method f) calls
+// the field's value: rewrite it to CallExpr(FieldAccess(x, f), args)
+function rewriteFieldCalls(program: Node) {
+    const methods = new Set<string>(), fnFields = new Set<string>();
+    for (const c of program.children) {
+        if (c.type !== "StructDef") continue;
+        (function walk(n: Node) {
+            if (n.type === "StructMethod") methods.add(n.value!);
+            if (n.type === "StructField" && String(n.varType ?? "").startsWith("fn(")) fnFields.add(n.value!);
+            if (n.type === "StructDef" || n.type === "StructOverrides") n.children.forEach(walk);
+        })(c);
+    }
+    const isFieldCall = (name: string) => fnFields.has(name) && !methods.has(name);
+    if (![...fnFields].some(isFieldCall)) return;
+    (function walk(n: Node) {
+        n.children.forEach(walk);
+        let recv: Node | undefined, field: string | undefined, args: Node[] = [];
+        if (n.type === "Call" && n.value!.includes(".")) {
+            const [obj, f] = n.value!.split(".");
+            if (!isFieldCall(f)) return;
+            recv = obj === "this" ? { type: "This", children: [], line: n.line, col: n.col } : { type: "Identifier", value: obj, children: [], line: n.line, col: n.col };
+            field = f; args = n.children;
+        } else if (n.type === "MethodCall" && isFieldCall(n.value!)) {
+            recv = n.children[0]; field = n.value!; args = n.children.slice(1);
+        } else {
+            return;
+        }
+        const callee: Node = { type: "FieldAccess", value: field, children: [recv], line: n.line, col: n.col };
+        n.type = "CallExpr";
+        n.value = describeCallee(callee);
+        n.children = [callee, ...args];
+    })(program);
+}
+
+// a declaration's type and name, either way round: `int x` or `x: int` (var, let, const and
+// struct fields). The type is undefined when there is none (`var x = 5;`).
+function parseDeclHead(tokens: Token[], what: string): { name: string, varType?: Ltype } {
+    if (tokens[1]?.value === ":") {
+        const nameTok = eatTok(tokens);
+        eat(tokens);
+        const varType = parseTypeAnnotation(tokens);
+        if (!varType) err(`Expected a type after '${nameTok.value}:', got '${peek(tokens) || "end of file"}'`, peekTok(tokens) ?? nameTok);
+        return { name: nameTok.value, varType };
+    }
+    const varType = parseTypeAnnotation(tokens);
+    const nameTok = peekTok(tokens);
+    if (!nameTok || !/^[A-Za-z_]\w*$/.test(nameTok.value)) err(`Expected a ${what} name, got '${nameTok?.value ?? "end of file"}'`, nameTok ?? lastTok);
+    eat(tokens);
+    return { name: nameTok.value, varType };
 }
 
 export function parse(rawTokens: string[]): Node {
@@ -585,7 +670,7 @@ function parseTokens(tokens: Token[]): Node {
         const out: Token[] = [];
         let depth = 1;
         while (true) {
-            const tok = eatTok(tokens);
+            const tok = tokens.shift();
             if (!tok) err(`Expected ')' to close the '(' after '${word}'`, open);
             if (tok.value === "(") depth++;
             else if (tok.value === ")") { depth--; if (depth === 0) break; }
@@ -649,6 +734,20 @@ function parseTokens(tokens: Token[]): Node {
         const t = peek(tokens);
         const tok = peekTok(tokens);
 
+        // a function inside a function (Closure.ts lifts it out and gives it the variables it uses)
+        if ((t === "function" || t === "fn") && /^[A-Za-z_]\w*$/.test(tokens[1]?.value ?? "") && tokens[2]?.value === "(") {
+            eat(tokens);
+            const name = eat(tokens);
+            eat(tokens);
+            const params = parseFunctionParams();
+            eat(tokens);
+            const returnType = parseReturnType();
+            eat(tokens);
+            const body = parseBlockBody();
+            eat(tokens);
+            return { type: "Function", value: name, varType: returnType, children: [...params, body], line: tok?.line, col: tok?.col };
+        }
+
         if (t === "if") { eat(tokens); return parseIf(); }
         if (t === "while") { eat(tokens); return parseWhile(); }
         if (t === "for") { eat(tokens); return parseFor(); }
@@ -683,8 +782,8 @@ function parseTokens(tokens: Token[]): Node {
 
         if (t === "var" || t === "let" || t === "const") {
             const vtok = eatTok(tokens);
-            const varType = parseTypeAnnotation(tokens);
-            const name = eat(tokens);
+            const { name, varType } = parseDeclHead(tokens, "variable");
+            if (peek(tokens) !== "=") err(`Expected '=' and a value after ${name}, got '${peek(tokens) || "end of file"}'`, peekTok(tokens) ?? vtok);
             eat(tokens);
             const exprTokens = untilSemicolon();
             if (!exprTokens.length) err(`Expected a value after '=' for ${name}`, vtok);
@@ -733,6 +832,16 @@ function parseTokens(tokens: Token[]): Node {
                 children: [{ type: "Identifier", value: name, children: [] }, parseWhole(rhs)],
                 line: exprTokens[0].line, col: exprTokens[0].col
             };
+        }
+
+        // p.f++, a[i]--: p.f = p.f + 1 (the target is parsed twice, as for p.f += 1)
+        const lastOp = exprTokens[exprTokens.length - 1]?.value;
+        if (exprTokens.length > 2 && (lastOp === "++" || lastOp === "--")) {
+            const targetToks = exprTokens.slice(0, -1);
+            const target = parseWhole(targetToks);
+            const one: Node = { type: "Number", value: "1", children: [] };
+            const value: Node = { type: "Binary", value: lastOp[0], children: [parseWhole(targetToks), one], line: exprTokens[0].line, col: exprTokens[0].col, compound: true };
+            return assignTo(target, value, exprTokens[0]);
         }
 
         if (exprTokens.length === 2 && (exprTokens[1].value === "++" || exprTokens[1].value === "--")) {
@@ -885,19 +994,25 @@ function parseTokens(tokens: Token[]): Node {
             }
             if (t === "fn") { methods.push(parseStructMethod()); continue; }
 
-            const mut = eat(tokens);
-            const fieldName = eat(tokens);
-            eat(tokens);
-            const fieldType = (parseTypeAnnotation(tokens)) ?? eat(tokens) as Ltype;
-            // an optional default: var tags: int[] = [];
+            // a field: var name: type; or var type name; with an optional default (var tags: int[] = [];)
+            const ftok = eatTok(tokens);
+            const mut = ftok.value;
+            if (mut !== "var" && mut !== "let" && mut !== "const") {
+                err(`Expected a field (var name: type;), a method (fn name() { ... }) or '}' in struct ${name}, got '${mut}'`, ftok);
+            }
+            const { name: fieldName, varType: fieldType } = parseDeclHead(tokens, "field");
+            if (!fieldType) err(`Field ${fieldName} needs a type: var ${fieldName}: int;`, ftok);
             let defaultTokens: Token[] = [];
             if (peek(tokens) === "=") {
                 eat(tokens);
                 defaultTokens = untilSemicolon();
-            } else {
+                if (!defaultTokens.length) err(`Expected a default value after '=' for field ${fieldName}`, ftok);
+            } else if (peek(tokens) === ";") {
                 eat(tokens);
+            } else {
+                err(`Expected ';' after field ${fieldName}, got '${peek(tokens) || "end of file"}'`, peekTok(tokens) ?? ftok);
             }
-            const f: Node = { type: "StructField", value: fieldName, varType: fieldType, children: defaultTokens.length ? [parseWhole(defaultTokens)] : [] };
+            const f: Node = { type: "StructField", value: fieldName, varType: fieldType, children: defaultTokens.length ? [parseWhole(defaultTokens)] : [], line: ftok.line, col: ftok.col };
             if (mut === "const") f.isConst = true;
             fields.push(f);
         }
@@ -1053,8 +1168,8 @@ function parseTokens(tokens: Token[]): Node {
         }
 
         if (t === "var" || t === "let" || t === "const") {
-            const varType = parseTypeAnnotation(tokens);
-            const name = eat(tokens)!;
+            const { name, varType } = parseDeclHead(tokens, "variable");
+            if (peek(tokens) !== "=") err(`Expected '=' and a value after ${name}, got '${peek(tokens) || "end of file"}'`, peekTok(tokens) ?? tok);
             eat(tokens);
             const expr = untilSemicolon();
             if (!expr.length) err(`Expected a value after '=' for ${name}`, tok);
@@ -1069,8 +1184,11 @@ function parseTokens(tokens: Token[]): Node {
             program.children.push({ type: "Function", value: "main", children: [body], line: tok.line, col: tok.col });
             continue;
         }
+
+        err(`Unexpected '${t}' at the top level: expected a function, struct, variable or main()`, tok);
     }
 
+    rewriteFieldCalls(program);
     return program;
 }
 

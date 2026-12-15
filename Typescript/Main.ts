@@ -8,6 +8,7 @@ import { declare } from "./Modules/Declare";
 import { validate, errors } from "./Modules/Validate";
 import { IRGen, printIR } from "./Modules/IR";
 import { renameShadowingLocals } from "./Modules/Shadow";
+import { liftClosures, displayName } from "./Modules/Closure";
 import { emitNASM } from "./Modules/Emitter";
 import { copyProp, DCE, fold, cse, insertFrees } from "./Modules/Optimize";
 
@@ -120,6 +121,7 @@ try {
 
 // an error from a line of an imported file is reported at the import, naming the file and its line
 function locate(msg: string): string {
+    msg = displayName(msg);
     const m = /^(\d+):(\d+):\s*([\s\S]*)$/.exec(msg);
     const src = m && sourceLines[Number(m[1]) - 1];
     if (!m || !src) return msg;
@@ -142,6 +144,8 @@ try {
 let ast: ReturnType<typeof parseWithPos>;
 try {
     ast = parseWithPos(tokens);
+    // functions inside functions move to the top level, with the variables they use (Closure.ts)
+    liftClosures(ast);
 } catch (e: any) {
     die(e.message);
 }
@@ -219,6 +223,9 @@ if (kernelMode) {
     const mainFn = fns.find(f => f.value === "main");
     if (mainFn) die(`${mainFn.line}:${mainFn.col}: --kernel: a kernel's entry point is kernel_main, not main`);
     if (!fns.some(f => f.value === "kernel_main")) die("--kernel: a kernel needs a kernel_main function (your boot code calls it)");
+} else if (!checkOnly && !optimizedAst.children.some(c => c.type === "Function" && c.value === "main")) {
+    // (--check skips this: the editor checks library files, which have no main)
+    die("No main() function: a program starts at main() { ... return 0; }");
 }
 
 // a local or parameter named like a global gets its own name (the emitter treats a global's name as the global)

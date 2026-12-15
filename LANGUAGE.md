@@ -81,7 +81,7 @@ Everything in `nolibc.c` reaches the operating system through two functions, `sy
 
 ## Program Structure
 
-Every program needs a `main` entry point. Functions and structs can be declared in any order — you can call something defined below the call site.
+Every program needs a `main` entry point (without one, compiling stops with `No main() function`). Functions and structs can be declared in any order — you can call something defined below the call site.
 
 ```
 function add(int a, int b) {
@@ -102,7 +102,7 @@ main() {
 |------------|-----------------------------------------------|
 | `int`      | 64-bit signed integer                         |
 | `float`    | 64-bit double-precision floating point        |
-| `bool`     | Boolean — `true` (1) or `false` (0)          |
+| `bool`     | Boolean — `true` (1) or `false` (0); `print` shows `true` / `false` |
 | `char`     | Single character, stored as its ASCII code    |
 | `string`   | Text — heap-allocated, null-terminated        |
 | `int[]`    | 1-D array of integers                         |
@@ -136,7 +136,7 @@ In an expression, `int`, `float`, `char` and `bool` mix freely. If either side i
 var f = 1.5;
 var n = 2;
 print(f + n);     // 3.5
-print(f < 0);     // 0 — the int 0 is compared as 0.0
+print(f < 0);     // false — the int 0 is compared as 0.0
 ```
 
 Other combinations are a compile error:
@@ -160,6 +160,13 @@ var int x = 10;
 var float f = 3.14;
 var string s = "hello";
 var bool b = true;
+```
+
+The type can also go after the name, as in struct fields:
+
+```
+var x: int = 10;
+const greeting: string = "hi";
 ```
 
 The type annotation is optional when it can be inferred from the value:
@@ -378,6 +385,48 @@ main() {
 - All of the function's parameters must have types.
 - A function returning an array, struct or tuple can only be a value if it always returns a new one, since whoever calls the value owns what it returns.
 - Arguments of a call through a value are checked against its type, and assigning a function of a different type (`fn(int): string` to an `fn(int): int` variable) is an error.
+- An array of functions is written `(fn(int): int)[]` (the brackets keep `[]` off the return type: `fn(int): int[]` is a function returning `int[]`). `[twice, square]` is one, and `fs[i](x)` calls an element.
+- A function value can be called wherever it is: in a struct field (`this.callback(x)`, as long as no struct has a method of the same name), a tuple element (`pair.0(x)`), an array element (`fs[i](x)`), or straight from a call that returns one (`makeAdder(1)(2)`).
+
+```
+struct Button {
+    var onClick: fn(int): int;
+}
+var b = Button { onClick: twice };
+print(b.onClick(4));       // 8
+```
+
+### Closures
+
+A function can be written inside another function. The inner function can use the outer function's variables and parameters, and it keeps them alive after the outer function returns:
+
+```
+function makeCounter(): fn(): int {
+    var int count = 0;
+    function next(): int {
+        count++;
+        return count;
+    }
+    return next;
+}
+
+main() {
+    var a = makeCounter();
+    var b = makeCounter();
+    print(a());    // 1
+    print(a());    // 2
+    print(b());    // 1: each call of makeCounter has its own count
+    return 0;
+}
+```
+
+- The variables are shared, not copied: the outer function and all of its inner functions see the same `count`, and a change made by one is seen by the others. Copies of a closure (`var c = a;`) share them too.
+- The outer function can also call an inner function by name, and inner functions can call each other and themselves.
+- An inner function is only visible inside the function it is written in.
+- An inner function can use numbers, bools, chars, strings, pointers and function values from outside it. Arrays, structs, maps and tuples can't be used from an inner function yet: pass them as parameters.
+- Functions can only be nested one level deep, and not inside struct methods or interrupt fns. `addr()` of an inner function is an error (its code alone doesn't have its variables).
+- Variables belong to the call of the outer function, not to a loop iteration: closures made in a loop share the loop's variables, and see their last values.
+- A closure's variables are freed when the last copy of the closure is gone. Two closures that hold each other through their variables are never freed.
 
 ### Returning Multiple Values
 
@@ -549,7 +598,7 @@ Any other escape (`"\q"`) is a compile error, and so is a string with no closing
 if (s == "Hello") {
     print(1);
 }
-print("apple" < "banana");   // 1
+print("apple" < "banana");   // true
 ```
 
 ### Characters and Substrings
@@ -715,6 +764,7 @@ main() {
 
 ### Fields
 
+- A field's type goes after its name (`var x: int;`) or before it (`var int x;`), as with variables.
 - `var` fields are mutable after construction.
 - `const` fields are read-only — assigning to them is a compile error.
 - A field can hold any type, including arrays (`var tags: int[];`), other structs (`var inner: Point;`), arrays of structs (`var items: Node[];`) or the struct's own type (`var next: Node;`, for linked lists).
@@ -751,7 +801,7 @@ main() {
 
   Reading a field that is `none` (other than comparing it) stops the program with `Error: Node.next was never set (or is none)`. `none` can only be stored in a struct field or compared with `==` / `!=`: a local variable, argument, array element, or number field can't be `none`.
 - A child inherits its parent's defaults.
-- Fields of fields, elements of array fields and methods of nested structs chain as expected: `box.inner.x = 3;`, `d.tags[0] += 1;`, `l.items[i].val`.
+- Fields of fields, elements of array fields and methods of nested structs chain as expected: `box.inner.x = 3;`, `d.tags[0] += 1;`, `this.count++;`, `l.items[i].val`.
 
 ### Methods
 

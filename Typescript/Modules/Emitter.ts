@@ -1,5 +1,5 @@
 import { IR } from "./IR";
-import { tupleTypeParts } from "./Scope";
+import { tupleTypeParts, arrayElemType } from "./Scope";
 
 // kernel: the program is a kernel (--kernel). Globals are set up at the start of kernel_main, and
 // a runtime error calls the kernel runtime's lrt_kernel_fail (which calls kernel_panic) instead of
@@ -10,6 +10,8 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
         "fmt db '%ld', 10, 0",
         "fmt_in db '%ld', 0",
         "fmt_str db '%s', 10, 0",
+        "true_str db 'true', 0",
+        "false_str db 'false', 0",
         "nl_str db 10, 0",        
         "__after_num dq 0",       
         "fmt_char db '%c', 0",
@@ -33,6 +35,10 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
         "extern sprintf",
         "extern free",
         "extern lrt_arr_new",
+        "extern lrt_env_new",
+        "extern lrt_env_release",
+        "extern lrt_closure_new",
+        "extern lrt_fn_release",
         "extern lrt_arr_push",
         "extern lrt_arr_pop",
         "extern lrt_arr_insert",
@@ -82,6 +88,7 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
     // instead of being set by code at the start of main. They hold it from the very start, so a
     // kernel's hooks (called while other globals are still being set up) can rely on them
     const staticGlobals = new Map<string, string>();
+    const staticFns = new Set<string>();     // functions used as values: each gets a static {code, -1, 0}
     {
         const firstEnterIdx = instructions.findIndex(i => i.op === "enter");
         if (firstEnterIdx > 0) {
@@ -158,7 +165,7 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
         if (instr.dynamic) dynamicStructs.add(instr.name);
     }
     const neededFrees = new Set<string>();
-    const isHeapElem = (t: string) => t === "string" || t.endsWith("[]") || /^[A-Z]/.test(t) || t.startsWith("(") || t.startsWith("map<");
+    const isHeapElem = (t: string) => t === "string" || t.endsWith("[]") || /^[A-Z]/.test(t) || t.startsWith("(") || t.startsWith("map<") || t.startsWith("fn(");
     const tupleParts = (t: string) => tupleTypeParts(t);
     function needsDeepFree(t: string | undefined): boolean {
         if (!t) return false;
@@ -170,9 +177,10 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
     }
     // unambiguous for nested types: "(" -> T_, ")" -> _E, "," -> _, "[]" -> _arr
     const mapParts = (t: string) => { const [key, value] = tupleTypeParts(`(${t.slice(4, -1)})`); return { key, value }; };
-    const mangle = (t: string) => t.replace(/\[\]/g, "_arr").replace(/\(/g, "T_").replace(/\)/g, "_E").replace(/,/g, "_").replace(/</g, "_L_").replace(/>/g, "_G_");
+    const mangle = (t: string) => t.replace(/\[\]/g, "_arr").replace(/\(/g, "T_").replace(/\)/g, "_E").replace(/,/g, "_").replace(/</g, "_L_").replace(/>/g, "_G_").replace(/:/g, "_R_");
     // the routine that frees a value of type t (plain free when it owns nothing else)
     function freeFn(t: string | undefined): string {
+        if (t?.startsWith("fn(")) return "lrt_fn_release";   // a function value: drop a reference (lrt.c)
         if (!needsDeepFree(t)) return "free";
         // the actual struct may be a child of t: free it through its own vtable
         if (dynamicStructs.has(t!)) { usesFreeDyn = true; return "__free_dyn"; }
@@ -188,7 +196,7 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
         }
         if (t.endsWith("[]")) {
             // lrt_arr_free(array, element free routine or NULL)
-            const elem = t.slice(0, -2);
+            const elem = arrayElemType(t)!;
             return [`${name}:`, isHeapElem(elem) ? `lea rsi, [rel ${freeFn(elem)}]` : `xor esi, esi`, `jmp lrt_arr_free`];
         }
         const out = [
@@ -614,7 +622,17 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
                     }
                     break;
                 }
-                if (instr.fn === "print_int" || instr.fn === "print_str" || instr.fn === "print") {
+                if (instr.fn === "print_bool") {
+                    // print(b) for a bool: true or false
+                    nasmLines.push(`mov rax, [rbp - ${loadOperand(instr.args[0])}]`);
+                    nasmLines.push(`lea rsi, [rel true_str]`);
+                    nasmLines.push(`lea rcx, [rel false_str]`);
+                    nasmLines.push(`test rax, rax`);
+                    nasmLines.push(`cmovz rsi, rcx`);
+                    nasmLines.push(`lea rdi, [rel fmt_str]`);
+                    nasmLines.push(`xor eax, eax`);
+                    nasmLines.push(`call printf`);
+                } else if (instr.fn === "print_int" || instr.fn === "print_str" || instr.fn === "print") {
                     const arg = instr.args[0];
                     const slot = loadOperand(arg);
                     const isString = stringTemps.has(instr.args[0]);
@@ -769,6 +787,7 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
                     });
                     if (xmmIdx > 0) nasmLines.push(`mov eax, ${xmmIdx}`);
                     else nasmLines.push(`xor eax, eax`);
+                    if (instr.env) nasmLines.push(`mov r10, ${memRef(instr.env)}`);
                     nasmLines.push(`call $${instr.fn}`);
                     if (instr.dst) {
                         if (instr.returns_float) {
@@ -1104,6 +1123,11 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
                 break;
             }
             case "free": {
+                if (instr.type?.startsWith("fn(")) {
+                    nasmLines.push(`mov rdi, ${memRef(instr.addr)}`);
+                    nasmLines.push(`call lrt_fn_release`);
+                    break;
+                }
                 if (needsDeepFree(instr.type)) {
                     nasmLines.push(`mov rdi, ${memRef(instr.addr)}`)
                     nasmLines.push(`call ${freeFn(instr.type)}`)
@@ -1328,13 +1352,80 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
                 break;
             }
             case "func_addr": {
-                nasmLines.push(`lea rax, [rel $${instr.fn}]`);
+                // a function value points at {code, refs, environment}; a top-level function's is
+                // static, with refs -1 so it is never freed. addr(fn) is the code itself
+                if (instr.raw) {
+                    nasmLines.push(`lea rax, [rel $${instr.fn}]`);
+                } else {
+                    staticFns.add(instr.fn);
+                    nasmLines.push(`lea rax, [rel __fnv_${instr.fn}]`);
+                }
                 nasmLines.push(`mov ${memRef(instr.dst)}, rax`);
                 break;
             }
+            case "closure_new": {
+                nasmLines.push(`lea rdi, [rel $${instr.fn}]`);
+                nasmLines.push(`mov rsi, ${memRef(instr.env)}`);
+                nasmLines.push(`call lrt_closure_new`);
+                nasmLines.push(`mov ${memRef(instr.dst)}, rax`);
+                break;
+            }
+            case "fn_retain": {
+                // one more reference (a static function's count stays -1)
+                const skip = `__retain_${freeSkipCount++}`;
+                nasmLines.push(`mov rax, ${memRef(instr.src)}`);
+                nasmLines.push(`test rax, rax`);
+                nasmLines.push(`jz ${skip}`);
+                nasmLines.push(`cmp qword [rax + 8], 0`);
+                nasmLines.push(`jl ${skip}`);
+                nasmLines.push(`inc qword [rax + 8]`);
+                nasmLines.push(`${skip}:`);
+                nasmLines.push(`mov ${memRef(instr.dst)}, rax`);
+                break;
+            }
+            case "env_new": {
+                nasmLines.push(`mov rdi, ${instr.slots}`);
+                nasmLines.push(`mov rsi, ${instr.strings}`);
+                nasmLines.push(`mov rdx, ${instr.fns}`);
+                nasmLines.push(`call lrt_env_new`);
+                nasmLines.push(`mov ${memRef(instr.dst)}, rax`);
+                break;
+            }
+            case "env_arg": {
+                nasmLines.push(`mov ${memRef(instr.dst)}, r10`);
+                break;
+            }
+            case "env_load": {
+                nasmLines.push(`mov rax, ${memRef(instr.env)}`);
+                nasmLines.push(`mov rax, [rax + ${32 + 8 * instr.slot}]`);
+                nasmLines.push(`mov ${memRef(instr.dst)}, rax`);
+                if (instr.is_float) floatVars.add(instr.dst);
+                if (instr.is_string) stringTemps.add(instr.dst);
+                break;
+            }
+            case "env_store": {
+                const at = 32 + 8 * instr.slot;
+                // the slot owns its string or function value: let go of the old one first
+                if (instr.kind) {
+                    nasmLines.push(`mov rax, ${memRef(instr.env)}`);
+                    nasmLines.push(`mov rdi, [rax + ${at}]`);
+                    nasmLines.push(`call ${instr.kind === "string" ? "free" : "lrt_fn_release"}`);
+                }
+                nasmLines.push(/^-?\d+$/.test(instr.src) ? `mov rcx, ${instr.src}` : `mov rcx, ${memRef(instr.src)}`);
+                nasmLines.push(`mov rax, ${memRef(instr.env)}`);
+                nasmLines.push(`mov [rax + ${at}], rcx`);
+                break;
+            }
+            case "env_release": {
+                nasmLines.push(`mov rdi, ${memRef(instr.env)}`);
+                nasmLines.push(`call lrt_env_release`);
+                break;
+            }
             case "call_indirect": {
-                // call the function whose address is in `target` (r11: rax carries the float-arg count)
+                // call through a function value {code, refs, environment}: the environment goes in r10
+                // (r11 holds the value: rax carries the float-arg count)
                 nasmLines.push(`mov r11, ${memRef(instr.target)}`);
+                nasmLines.push(`mov r10, [r11 + 16]`);
                 let xmm = 0, gp = 0;
                 instr.args.forEach(arg => {
                     if (floatVars.has(arg)) nasmLines.push(`movsd xmm${xmm++}, ${memRef(arg)}`);
@@ -1342,7 +1433,7 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
                     else nasmLines.push(`mov ${sysv[gp++]}, ${memRef(arg)}`);
                 });
                 nasmLines.push(xmm > 0 ? `mov eax, ${xmm}` : `xor eax, eax`);
-                nasmLines.push(`call r11`);
+                nasmLines.push(`call [r11]`);
                 if (instr.returns_float) {
                     nasmLines.push(`movsd ${memRef(instr.dst)}, xmm0`);
                     floatVars.add(instr.dst);
@@ -1456,6 +1547,11 @@ export function emitNASM(instructions: IR[], options: { kernel?: boolean } = {})
     if (floatConsts.length > 0) {
         const dataIdx = nasmLines.indexOf("section .data") + 1;
         nasmLines.splice(dataIdx, 0, ...floatConsts);
+    }
+
+    if (staticFns.size > 0) {
+        const dataIdx = nasmLines.indexOf("section .data") + 1;
+        nasmLines.splice(dataIdx, 0, "align 8", ...[...staticFns].map(f => `__fnv_${f}: dq $${f}, -1, 0`));
     }
 
     const vtables = new Map<string, string[]>();

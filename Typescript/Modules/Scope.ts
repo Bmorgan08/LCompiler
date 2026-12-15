@@ -84,6 +84,18 @@ export function tupleTypeParts(t: string): string[] {
 }
 
 // "fn(int,(string,int)):float" -> { params: ["int", "(string,int)"], ret: "float" }
+// An array of functions is written (fn(int): int)[]: the brackets keep the [] off the return type
+// (fn(int): int[] is a function returning int[]). arrayElemType unwraps them, arrayTypeOf adds them.
+export function arrayElemType(t: string | undefined): string | undefined {
+    if (!t?.endsWith("[]")) return undefined;
+    const e = t.slice(0, -2);
+    if (e.startsWith("(fn(") && e.endsWith(")") && tupleTypeParts(e).length === 1) return e.slice(1, -1);
+    return e;
+}
+export function arrayTypeOf(elem: string): string {
+    return elem.startsWith("fn(") ? `(${elem})[]` : `${elem}[]`;
+}
+
 export function fnTypeParts(t: string): { params: string[], ret: string } | undefined {
     if (!t.startsWith("fn(")) return undefined;
     let depth = 0, close = -1;

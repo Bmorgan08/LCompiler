@@ -1,13 +1,15 @@
 import { Node, SIZED_INTS } from "./Parser";
-import { lookupStruct, tupleTypeParts, fnTypeParts, mapTypeParts, isSizedInt, isSmallInt, isPtrType, sizeOfType } from "./Scope";
+import { lookupStruct, tupleTypeParts, fnTypeParts, arrayElemType, arrayTypeOf, mapTypeParts, isSizedInt, isSmallInt, isPtrType, sizeOfType } from "./Scope";
 import { findFreshFunctions } from "./Fresh";
+import { closures, liftedFrom } from "./Closure";
 
 export type IR =
     | {op: "label", name: string}
     | {op: "jmp", target: string}
     | {op: "jz", cond: string, target: string}
     | {op: "jnz", cond: string, target: string}
-    | {op: "call", dst?: string, fn: string, args: string[], returns_string?: boolean, returns_float?: boolean, returns_heap?: boolean, retType?: string}
+    | {op: "call", dst?: string, fn: string, args: string[], returns_string?: boolean, returns_float?: boolean, returns_heap?: boolean, retType?: string,
+       returns_fn?: boolean, env?: string}   // returns_fn: a function value the caller owns; env: passed in r10 (an inner function)
     | {op: "eq", dst: string, a: string, b: string}
     | {op: "neq", dst: string, a: string, b: string}
     | {op: "lt", dst: string, a: string, b: string, unsigned?: boolean}    // unsigned: u64 values and addresses
@@ -84,12 +86,12 @@ export type IR =
     | {op: "struct_alloc", dst: string, structName: string, numFields: number, heapFields?: number[]}
     | {op: "field_store", base: string, offset: number, src: string, fieldType?: string}
     | {op: "field_load", dst: string, base: string, offset: number, is_string?: boolean, is_float?: boolean}
-    | {op: "vtable_call", dst: string, base: string, slot: number, args: string[], returns_string?: boolean, returns_float?: boolean, returns_heap?: boolean, retType?: string}
+    | {op: "vtable_call", dst: string, base: string, slot: number, args: string[], returns_string?: boolean, returns_float?: boolean, returns_heap?: boolean, retType?: string, returns_fn?: boolean}
     | {op: "type_layout", name: string, fields: { offset: number, type: string }[], dynamic?: boolean}   // heap fields of a struct; dynamic: freed through its vtable
     | {op: "str_cmp", dst: string, a: string, b: string}                              // strcmp(a, b): <0, 0 or >0
     | {op: "str_sub", dst: string, src: string, start: string, end: string}           // new string src[start..end]
     | {op: "check_set", src: string, message: string}                                 // stop with `message` if src is NULL (a field never set)
-    | {op: "func_addr", dst: string, fn: string}                                      // the address of function fn (a function value)
+    | {op: "func_addr", dst: string, fn: string, raw?: boolean, type?: string}      // function fn as a value (its static {code, -1, 0}); raw: its code's address (addr(fn))
     | {op: "map_new", dst: string, stringKeys: boolean, type: string}
     | {op: "map_get", dst: string, map: string, key: string, is_string?: boolean, is_float?: boolean}   // stops if the key is missing
     | {op: "map_set", map: string, key: string, src: string, valType?: string}        // the value it replaces is freed
@@ -97,7 +99,15 @@ export type IR =
     | {op: "map_remove", map: string, key: string, valType?: string}                  // the removed value is freed
     | {op: "map_keys", dst: string, map: string, type: string}                        // a new array of the keys
     | {op: "map_len", dst: string, map: string}
-    | {op: "call_indirect", dst: string, target: string, args: string[], returns_string?: boolean, returns_float?: boolean, returns_heap?: boolean, retType?: string}
+    | {op: "call_indirect", dst: string, target: string, args: string[], returns_string?: boolean, returns_float?: boolean, returns_heap?: boolean, retType?: string, returns_fn?: boolean}
+    // closures (Closure.ts): an environment is {refs, slots, string slot bits, fn slot bits, slot...}
+    | {op: "env_new", dst: string, slots: number, strings: number, fns: number}
+    | {op: "env_arg", dst: string}                                                    // an inner function's environment, from r10
+    | {op: "env_load", dst: string, env: string, slot: number, is_float?: boolean, is_string?: boolean}
+    | {op: "env_store", env: string, slot: number, src: string, kind?: "string" | "fn"}   // the slot owns src; its old string/fn is freed/released
+    | {op: "env_release", env: string}
+    | {op: "closure_new", dst: string, fn: string, env: string, type: string}        // inner function fn as a value holding env
+    | {op: "fn_retain", dst: string, src: string, type: string}                      // another reference to a function value
     | {op: "vtable_ptr", dst: string, structName: string}
     | {op: "vtable_entry", structName: string, methodName: string, implName: string}
 
@@ -134,6 +144,8 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
     const structTypeMap = new Map<string, string>()
     let currentStructName: string| undefined
     let currentFunction: string | undefined
+    // the closure family (Closure.ts) of the function being generated, when it has an environment
+    let currentFamily: string | undefined
     const globalNames = new Set<string>();
     const globalFloatNames = new Set<string>();
     const functionParamTypes = new Map<string, (string | undefined)[]>();
@@ -144,7 +156,7 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
     const varTypes = new Map<string, string>();
     const foundRetTypes = new Map<string, string>();   // function (".name" for a method) -> what it returns
     let currentRetKey: string | undefined;
-    const elemT = (t?: string) => t?.endsWith("[]") ? t.slice(0, -2) : undefined;
+    const elemT = (t?: string) => arrayElemType(t);
     const structT = (t?: string) => t && /^[A-Z]/.test(t) && !t.endsWith("[]") ? t : undefined;
     // "(string,int[],P)" -> ["string", "int[]", "P"] (element types can't contain commas)
     const tupleElems = (t?: string) => t && t.startsWith("(") && t.endsWith(")") ? tupleTypeParts(t) : undefined;
@@ -182,7 +194,7 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
                 const ts = n.children.map(typeOf);
                 if (ts.some(t => t === "float")) return "float[]";
                 const first = ts.find(t => t !== undefined);
-                return `${first ?? "int"}[]`;
+                return arrayTypeOf(first ?? "int");
             }
             case "StructInstantiate": return n.value!;
             case "Tuple": return `(${n.children.map(c => typeOf(c) ?? "int").join(",")})`;
@@ -204,6 +216,7 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
                 return f ? String(f.type) : undefined;
             }
             case "TupleAccess": return tupleElems(typeOf(n.children[0]))?.[Number(n.value)];
+            case "CallExpr": return fnTypeParts(typeOf(n.children[0]) ?? "")?.ret;
             case "Call": {
                 if (n.value!.includes(".")) {
                     const [obj, method] = n.value!.split(".");
@@ -350,6 +363,32 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
         return node.children.some(c => isAssigned(c, name));
     }
 
+    const isFnT = (t: string | undefined) => !!t && t.startsWith("fn(");
+    // a function value that is already the caller's own reference (a new closure, a retain, a
+    // static function, or what a call returned)
+    function isFreshFn(name: string): boolean {
+        const producer = [...instructions].reverse().find(i => 'dst' in i && (i as any).dst === name);
+        if (!producer) return false;
+        if (producer.op === "closure_new" || producer.op === "fn_retain") return true;
+        if (producer.op === "func_addr") return !producer.raw;
+        if (producer.op === "call" || producer.op === "call_indirect" || producer.op === "vtable_call") return producer.returns_fn === true;
+        return false;
+    }
+    // a function value stored somewhere that will release it: take a reference unless it is new
+    function ownFn(src: string, type: string): string {
+        if (/^-?\d+$/.test(src) || isFreshFn(src)) return src;
+        const copy = fresh();
+        emit({ op: "fn_retain", dst: copy, src, type });
+        varTypes.set(copy, type);
+        return copy;
+    }
+    // the environment holding this function family's captured variables, if it has one
+    function familyOf(fn: string | undefined): string | undefined {
+        if (!fn) return undefined;
+        const outer = liftedFrom.get(fn) ?? fn;
+        return (closures.get(outer)?.slots.length ?? 0) > 0 ? outer : undefined;
+    }
+
     function ownField(src: string): string {
         if (!isStringTemp(src) || isFreshString(src)) return src
         const copy = fresh()
@@ -473,6 +512,7 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
     function storeValue(val: string, slot: string | undefined): string {
         if (slot === "float") return asFloat(val);
         if (slot === "string") return ownField(val);
+        if (isFnT(slot)) return ownFn(val, slot!);
         return val;
     }
 
@@ -631,7 +671,8 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
         const returnsHeap = heapFunctions.has(key);
         noteType(dst, known);
         if (returnsHeap && known) varTypes.set(dst, known);
-        emit({ op: "vtable_call", dst, base, slot, args: [base, ...args], returns_string: returnsString,
+        if (isFnT(known)) varTypes.set(dst, known!);
+        emit({ op: "vtable_call", dst, base, slot, args: [base, ...args], ...(isFnT(known) ? { returns_fn: true, retType: known } : {}), returns_string: returnsString,
                returns_float: returnsFloat, returns_heap: returnsHeap, retType: returnsHeap ? known : undefined });
         return dst;
     }
@@ -662,6 +703,26 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
         return addr;
     }
 
+    // a call through the function value in `target` (a variable or temp)
+    function genIndirectCall(target: string, valueType: { params: string[], ret: string }, argNodes: Node[]): string {
+        const args = argNodes.map((a, i) => {
+            const v = genExpr(a);
+            if (valueType.params[i] === "float") return asFloat(v);
+            if (valueType.params[i] === "int" && floatTemps.has(v)) { const c = fresh(); emit({ op: "ftoi", dst: c, src: v }); return c; }
+            return v;
+        });
+        const dst = fresh();
+        const ret = valueType.ret;
+        noteType(dst, ret);
+        if (isHeapT(ret)) varTypes.set(dst, ret);
+        if (structT(ret)) structTypeMap.set(dst, ret);
+        if (isFnT(ret)) varTypes.set(dst, ret);
+        emit({ op: "call_indirect", dst, target, args, returns_string: ret === "string", returns_float: ret === "float",
+               returns_heap: isHeapT(ret) && ret !== "string", retType: isHeapT(ret) && ret !== "string" ? ret : isFnT(ret) ? ret : undefined,
+               returns_fn: isFnT(ret) });
+        return dst;
+    }
+
     function genExpr(node: Node): string {
         switch (node.type) {
             case "MapLiteral": {
@@ -680,6 +741,13 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
             }
             case "MethodCall":
                 return genMethodCall(node.children[0], node.value!, node.children.slice(1), node);
+
+            // a call through any expression holding a function value: pair.0(x), this.callback(x)
+            case "CallExpr": {
+                const valueType = fnTypeParts(typeOf(node.children[0]) ?? "");
+                if (!valueType) throw new Error(`${node.value} is not a function value`);
+                return genIndirectCall(genExpr(node.children[0]), valueType, node.children.slice(1));
+            }
 
 
             case "StructInstantiate": {
@@ -916,7 +984,7 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
 
             case "AddrOf": {
                 const dst = fresh();
-                if (node.varType === "function") { emit({ op: "func_addr", dst, fn: node.value! }); return dst; }
+                if (node.varType === "function") { emit({ op: "func_addr", dst, fn: node.value!, raw: true }); return dst; }
                 if (node.varType === "global") { emit({ op: "global_addr", dst, name: node.value! }); return dst; }
                 return ptrAddress(node);
             }
@@ -948,8 +1016,13 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
                     if (isHeapT(ret) && ret !== "string" && !heapFunctions.has(node.value!)) {
                         throw new Error(`${node.line}:${node.col}: ${node.value} can only be used as a value if it always returns a new ${ret}`);
                     }
-                    emit({ op: "func_addr", dst, fn: node.value! });
-                    varTypes.set(dst, functionValueT(node.value!));
+                    const type = functionValueT(node.value!);
+                    if (liftedFrom.has(node.value!) && familyOf(node.value!) && currentFamily === familyOf(node.value!)) {
+                        emit({ op: "closure_new", dst, fn: node.value!, env: "__env", type });
+                    } else {
+                        emit({ op: "func_addr", dst, fn: node.value!, type });
+                    }
+                    varTypes.set(dst, type);
                     return dst;
                 }
                 if (floatTemps.has(node.value!)) floatTemps.add(dst);
@@ -1096,22 +1169,7 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
 
                 // a call through a variable holding a function
                 const valueType = !isFunctionName(node.value!) ? fnTypeParts(varTypes.get(node.value!) ?? "") : undefined;
-                if (valueType) {
-                    const args = node.children.map((a, i) => {
-                        const v = genExpr(a);
-                        if (valueType.params[i] === "float") return asFloat(v);
-                        if (valueType.params[i] === "int" && floatTemps.has(v)) { const c = fresh(); emit({ op: "ftoi", dst: c, src: v }); return c; }
-                        return v;
-                    });
-                    const dst = fresh();
-                    const ret = valueType.ret;
-                    noteType(dst, ret);
-                    if (isHeapT(ret)) varTypes.set(dst, ret);
-                    if (structT(ret)) structTypeMap.set(dst, ret);
-                    emit({ op: "call_indirect", dst, target: node.value!, args, returns_string: ret === "string", returns_float: ret === "float",
-                           returns_heap: isHeapT(ret) && ret !== "string", retType: isHeapT(ret) && ret !== "string" ? ret : undefined });
-                    return dst;
-                }
+                if (valueType) return genIndirectCall(node.value!, valueType, node.children);
 
                 // convert int <-> float arguments to the parameter's type, as assignment does
                 const paramTypes = functionParamTypes.get(node.value!);
@@ -1142,8 +1200,11 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
                 const returnsHeap = heapFunctions.has(node.value!);
                 if (returnsHeap && known) varTypes.set(dst, known);
 
-                emit({ op: "call", dst, fn: node.value!, args, returns_string: returnsString, returns_float: returnsFloat,
-                       returns_heap: returnsHeap, retType: returnsHeap ? known : undefined });
+                if (isFnT(known)) varTypes.set(dst, known!);
+                const env = liftedFrom.has(node.value!) && familyOf(node.value!) && currentFamily === familyOf(node.value!) ? "__env" : undefined;
+                emit({ op: "call", dst, fn: node.printBool ? "print_bool" : node.value!, args, returns_string: returnsString, returns_float: returnsFloat,
+                       returns_heap: returnsHeap, retType: returnsHeap ? known : isFnT(known) ? known : undefined,
+                       ...(isFnT(known) ? { returns_fn: true } : {}), ...(env ? { env } : {}) });
                 // an assembly/C function returning a u8 (say) only sets the low bits of rax
                 if (externFns.has(node.value!) && isSmallInt(known)) {
                     const cut = fresh();
@@ -1154,7 +1215,9 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
             }
 
             case "Assign": {
-                const src = genExpr(node.children[0]);
+                let src = genExpr(node.children[0]);
+                const assignedT = varTypes.get(node.value!);
+                if (isFnT(assignedT)) src = ownFn(src, assignedT!);
                 emit({ op: "mov", dst: node.value!, src: ownString(node.value!, src) });
                 return node.value!;
             }
@@ -1232,7 +1295,8 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
                         (allocInstr as any).heapFields.push(i * 8);
                         strIdx.add(i);
                     }
-                    emit({ op: "field_store", base: dst, offset: i * 8, src: ownField(val), fieldType: typeOf(el) });
+                    const elT = typeOf(el);
+                    emit({ op: "field_store", base: dst, offset: i * 8, src: isFnT(elT) ? ownFn(val, elT!) : ownField(val), fieldType: elT });
                 });
                 return dst;
             }
@@ -1385,7 +1449,8 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
                 } else {
                     if (dstIsFloat || srcIsFloat) floatTemps.add(node.value!);
                     if (tupleStrings.has(src)) tupleStrings.set(node.value!, tupleStrings.get(src)!)
-                    emit({ op: "mov", dst: node.value!, src: ownString(node.value!, src), decl: true });
+                    const owned = isFnT(declType) ? ownFn(src, declType!) : ownString(node.value!, src);
+                    emit({ op: "mov", dst: node.value!, src: owned, decl: true });
                 }
                 if (node.children[0].type === "StructInstantiate") {
                     structTypeMap.set(node.value!, node.children[0].value!)
@@ -1410,6 +1475,7 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
                     stringVars.add(copy);
                     val = copy;
                 }
+                if (isFnT(retType)) val = ownFn(val, retType!);
                 if (currentRetKey) {
                     const seen = foundRetTypes.get(currentRetKey);
                     const t = retType ?? "?";
@@ -1583,6 +1649,57 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
         }
     }
 
+    // Captured variables live in the environment, not in the function's frame: every read of one
+    // becomes an env_load, every write an env_store. The outer function owns the environment and
+    // releases it before each return (closures made from it hold their own reference).
+    function useEnvironment(body: IR[], allSlots: string[], types: Map<string, string>, owner: boolean, own: Set<string>): IR[] {
+        const out: IR[] = [];
+        // an inner function's own variable hides a captured one of the same name
+        const slots = { includes: (n: string) => allSlots.includes(n) && !own.has(n), indexOf: (n: string) => allSlots.indexOf(n) };
+        // fields that hold names that aren't variables being read
+        const notRead = new Set(["op", "dst", "name", "fn", "structName", "methodName", "implName", "text", "type", "elemType",
+                                 "fieldType", "retType", "valType", "message", "env", "kind"]);
+        const kindOf = (name: string) => types.get(name) === "string" ? "string" as const : isFnT(types.get(name)) ? "fn" as const : undefined;
+        const load = (dst: string, name: string) => {
+            const t = types.get(name);
+            out.push({ op: "env_load", dst, env: "__env", slot: slots.indexOf(name),
+                       ...(t === "float" ? { is_float: true } : {}), ...(t === "string" ? { is_string: true } : {}) });
+            if (t === "float") floatTemps.add(dst);
+            if (t === "string") stringVars.add(dst);
+        };
+        for (const instr of body) {
+            // x = y: a straight load or store
+            if (instr.op === "mov" && slots.includes(instr.src) && !slots.includes(instr.dst)) { load(instr.dst, instr.src); continue; }
+            const copy: any = { ...instr };
+            const isJump = instr.op === "jmp" || instr.op === "jz" || instr.op === "jnz";
+            for (const key of Object.keys(copy)) {
+                if (notRead.has(key) || (key === "target" && isJump)) continue;
+                if (key === "value" && (instr.op === "const" || instr.op === "string_const" || instr.op === "fconst")) continue;
+                const v = copy[key];
+                if (typeof v === "string" && slots.includes(v)) { const r = fresh(); load(r, v); copy[key] = r; }
+                else if (Array.isArray(v)) copy[key] = v.map((a: any) => {
+                    if (typeof a !== "string" || !slots.includes(a)) return a;
+                    const r = fresh(); load(r, a); return r;
+                });
+            }
+            if (instr.op === "ret" && owner) out.push({ op: "env_release", env: "__env" });
+            const dst = (copy as any).dst;
+            if (typeof dst === "string" && slots.includes(dst)) {
+                if (copy.op === "mov") {
+                    out.push({ op: "env_store", env: "__env", slot: slots.indexOf(dst), src: copy.src, ...(kindOf(dst) ? { kind: kindOf(dst) } : {}) });
+                    continue;
+                }
+                const w = fresh();
+                copy.dst = w;
+                out.push(copy);
+                out.push({ op: "env_store", env: "__env", slot: slots.indexOf(dst), src: w, ...(kindOf(dst) ? { kind: kindOf(dst) } : {}) });
+                continue;
+            }
+            out.push(copy);
+        }
+        return out;
+    }
+
     function genFunction(node: Node) {
         const params = node.children
             .filter(c => c.type === "Identifier")
@@ -1591,9 +1708,14 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
 
         currentFunction = node.value!;
         currentRetKey = node.value!;
+        currentFamily = familyOf(node.value!);
+        const closure = currentFamily ? closures.get(currentFamily)! : undefined;
+        const isInner = liftedFrom.has(node.value!);
         // an interrupt fn: the CPU jumps to a stub under its name, which calls the body (__isr_<name>)
         const fnName = node.interrupt ? `__isr_${node.value}` : node.value!;
         emit({ op: "enter", name: fnName, params });
+        // an inner function's environment comes in r10: save it before anything else runs
+        if (closure && isInner) emit({ op: "env_arg", dst: "__env" });
         for (const v of [...varTypes.keys()]) { if (!globalNames.has(v)) varTypes.delete(v); }
         for (const v of [...tupleStrings.keys()]) { if (!/^t\d+$/.test(v) && !globalNames.has(v)) tupleStrings.delete(v); }
 
@@ -1626,8 +1748,47 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
             }
         }
 
+        // an inner function's own names (parameters and variables), which hide captured ones
+        const ownNames = new Set<string>(params);
+        (function walk(n: Node) { if (n.type === "VarDecl" || n.type === "ForIn") ownNames.add(n.value!); n.children.forEach(walk); })(body);
+        if (closure) {
+            // what is known about the captured variables (an inner function never declares them)
+            for (const name of closure.slots) {
+                if (isInner && ownNames.has(name)) continue;
+                const ct = closure.types.get(name);
+                if (ct && ct !== "unknown") varTypes.set(name, ct);
+                if (ct === "string") stringVars.add(name);
+                if (ct === "float") floatTemps.add(name);
+            }
+            if (!isInner) {
+                // the outer function makes the environment; captured parameters start in it
+                const bits = (want: (t: string | undefined) => boolean) =>
+                    closure.slots.reduce((m, name, i) => want(closure.types.get(name)) ? m + 2 ** i : m, 0);
+                if (closure.slots.length > 52) throw new Error(`${node.line}:${node.col}: inner functions of ${node.value} use ${closure.slots.length} of its variables; at most 52 can be shared`);
+                emit({ op: "env_new", dst: "__env", slots: closure.slots.length, strings: bits(t => t === "string"), fns: bits(isFnT) });
+                for (const p of params) {
+                    const slot = closure.slots.indexOf(p);
+                    if (slot < 0) continue;
+                    const pt = closure.types.get(p);
+                    let src = p;
+                    if (pt === "string") { src = fresh(); emit({ op: "str_dup", dst: src, src: p }); }
+                    if (isFnT(pt)) src = ownFn(p, pt!);
+                    emit({ op: "env_store", env: "__env", slot, src, ...(pt === "string" ? { kind: "string" as const } : isFnT(pt) ? { kind: "fn" as const } : {}) });
+                }
+            }
+        }
+
+        const bodyStart = instructions.length;
         genStmt(body);
+        // falling off the end returns 0, like a bare return; (and frees what the function owns:
+        // insertFrees frees at returns)
+        if (instructions[instructions.length - 1]?.op !== "ret") emit({ op: "ret", value: "0" });
+        if (closure) {
+            const rewritten = useEnvironment(instructions.splice(bodyStart), closure.slots, closure.types, !isInner, isInner ? ownNames : new Set());
+            instructions.push(...rewritten);
+        }
         emit({ op: "leave" });
+        currentFamily = undefined;
         // after the body, so it never sits before the first function (where global set-up code goes)
         if (node.interrupt) emit({ op: "isr_stub", name: node.value!, fn: fnName, errorCode: params.length === 2 });
     }
@@ -1740,7 +1901,7 @@ function generateIR(ast: Node, knownRetTypes: Map<string, string>, final: boolea
         if (!def) continue;
         const layout = getLayout(name);
         const fields = def.fields
-            .filter(f => isHeapT(String(f.type)))
+            .filter(f => isHeapT(String(f.type)) || String(f.type).startsWith("fn("))
             .map(f => ({ offset: layout.get(f.name)!, type: String(f.type) }));
         emit({ op: "type_layout", name, fields, dynamic: hasVtable(name) });
     }
@@ -1762,6 +1923,27 @@ export function printIR(instructions: IR[]): string {
 
     for (const instr of instructions) {
         switch (instr.op) {
+            case "env_new":
+                lines.push(`  env_new   ${instr.dst} = [${instr.slots} slots]`);
+                break;
+            case "env_arg":
+                lines.push(`  env_arg   ${instr.dst} = r10`);
+                break;
+            case "env_load":
+                lines.push(`  env_load  ${instr.dst} = ${instr.env}[${instr.slot}]`);
+                break;
+            case "env_store":
+                lines.push(`  env_store ${instr.env}[${instr.slot}] = ${instr.src}`);
+                break;
+            case "env_release":
+                lines.push(`  env_release ${instr.env}`);
+                break;
+            case "closure_new":
+                lines.push(`  closure   ${instr.dst} = ${instr.fn} with ${instr.env}`);
+                break;
+            case "fn_retain":
+                lines.push(`  fn_retain ${instr.dst} = ${instr.src}`);
+                break;
             case "str_dup":
                 lines.push(`  str_dup   ${instr.dst} = ${instr.src}`);
                 break;

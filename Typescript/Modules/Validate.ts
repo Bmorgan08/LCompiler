@@ -1,8 +1,9 @@
 import { Node, SIZED_INTS } from "./Parser";
-import { SymbolEntry, Scope, resolve, createScope, define, registerStruct, StructDef, lookupStruct, StructField, tupleTypeParts, fnTypeParts, mapTypeParts,
+import { SymbolEntry, Scope, resolve, createScope, define, registerStruct, StructDef, lookupStruct, StructField, tupleTypeParts, fnTypeParts, mapTypeParts, arrayElemType, arrayTypeOf,
          isSizedInt, isSmallInt, isPtrType, ptrElem, isPackedStruct, packedLayout, sizeOfType } from "./Scope";
 import { Ltype } from "./Scope";
 import { findFreshFunctions, isFreshHeapExpr } from "./Fresh";
+import { closures, liftedFrom, capturable, ClosureInfo } from "./Closure";
 
 function err(node: Node, msg: string): never {
     const prefix = (node.line && node.col) ? `${node.line}:${node.col}: ` : "";
@@ -35,7 +36,7 @@ const isScalar = (t: Ltype | undefined) => t === "int" || t === "float" || t ===
 // whole numbers: int, char, bool and the sized integers
 const isIntLike = (t: Ltype | undefined) => t === "int" || t === "char" || t === "bool" || isSizedInt(t);
 const isHeapType = (t: Ltype | undefined) => !!t && !isScalar(t) && t !== "unknown" && t !== "void";
-const elemOf = (t: Ltype | undefined): Ltype | undefined => t?.endsWith("[]") ? t.slice(0, -2) : mapTypeParts(t)?.value;
+const elemOf = (t: Ltype | undefined): Ltype | undefined => t?.endsWith("[]") ? arrayElemType(t) as Ltype : mapTypeParts(t)?.value;
 const isMapType = (t: Ltype | undefined) => !!mapTypeParts(t);
 // map keys are compared by value: numbers, chars, bools and strings
 const MAP_KEY_TYPES = ["int", "float", "char", "bool", "string"];
@@ -71,6 +72,19 @@ let paramTypes = new Map<string, (string | undefined)[]>(); // function -> decla
 let currentReturnType: Ltype | undefined;                // the declared return type of the function being checked
 let methodParamTypes = new Map<string, (string | undefined)[]>();   // "Struct.method" -> declared parameter types
 let interruptFns = new Set<string>();                    // interrupt fn names: the CPU calls them, L code can't
+let capturing: ClosureInfo | undefined;                  // the function being checked, when inner functions use its variables
+
+// a variable of the function being checked that an inner function uses: note its type (Closure.ts)
+function noteCapture(name: string, type: string | undefined, isConst: boolean, at: Node) {
+    if (!capturing || !capturing.slots.includes(name)) return;
+    const t = type ?? "unknown";
+    const seen = capturing.types.get(name);
+    if (seen && seen !== t && seen !== "unknown" && t !== "unknown") {
+        err(at, `${name} is declared as ${seen} and as ${t}, and an inner function uses it: give the two different names`);
+    }
+    if (!seen || seen === "unknown") capturing.types.set(name, t);
+    if (isConst) capturing.consts.add(name);
+}
 
 // built-ins' parameter types ("any" accepts anything)
 const BUILTIN_PARAMS: Record<string, string[]> = {
@@ -161,6 +175,9 @@ function rootsBehind(value: Node, scope: Scope): Set<SymbolEntry> {
             } else if (!freshFunctions.has(value.value!)) {
                 value.children.forEach(a => add(rootsBehind(a, scope)));
             }
+            break;
+        case "CallExpr":
+            value.children.slice(1).forEach(a => add(rootsBehind(a, scope)));
             break;
         case "MethodCall":
             value.children.forEach(a => add(rootsBehind(a, scope)));
@@ -267,6 +284,7 @@ function validateLoopBody(parts: Node[], scope: Scope) {
 
 function calleeKey(call: Node): string {
     if (call.type === "MethodCall") return "." + call.value!;
+    if (call.type === "CallExpr") return "(" + call.value! + ")";   // a function value: unknown
     return call.value!.includes(".") ? "." + call.value!.split(".")[1] : call.value!;
 }
 
@@ -324,7 +342,7 @@ function findGlobalReassigns(ast: Node): Map<string, Set<string>> {
         if (!direct.has(key)) { direct.set(key, new Set()); calls.set(key, new Set()); }
         (function walk(n: Node) {
             if (n.type === "Assign" && heapGlobalNames.has(n.value!)) direct.get(key)!.add(n.value!);
-            if (n.type === "Call" || n.type === "MethodCall") calls.get(key)!.add(calleeKey(n));
+            if (n.type === "Call" || n.type === "MethodCall" || n.type === "CallExpr") calls.get(key)!.add(calleeKey(n));
             n.children.forEach(walk);
         })(body);
     }
@@ -373,8 +391,9 @@ function findParamMutations(ast: Node): Map<string, Set<number>> {
                 const recv = n.type === "MethodCall" ? rootName(n.children[0]) : n.value!.split(".")[0];
                 if ((method === "pop" || method === "remove") && recv !== undefined && alias.has(recv)) set.add(alias.get(recv)!);
             }
-            if (n.type === "Call" || n.type === "MethodCall") {
+            if (n.type === "Call" || n.type === "MethodCall" || n.type === "CallExpr") {
                 const args = n.type === "MethodCall" ? n.children
+                    : n.type === "CallExpr" ? n.children.slice(1)
                     : n.value!.includes(".") ? [{ type: "Identifier", value: n.value!.split(".")[0], children: [] } as Node, ...n.children]
                     : n.children;
                 args.forEach((a, i) => {
@@ -611,7 +630,7 @@ function literalValue(n: Node): bigint | undefined {
 // a type that raw memory can hold: ptr<T> needs a T with a size (not a string, array or float)
 function checkLowLevelType(t: string | undefined, at: Node) {
     if (!t) return;
-    if (t.endsWith("[]")) return checkLowLevelType(t.slice(0, -2), at);
+    if (t.endsWith("[]")) return checkLowLevelType(arrayElemType(t), at);
     if (!isPtrType(t)) return;
     const elem = ptrElem(t)!;
     let size: number | undefined;
@@ -781,7 +800,7 @@ function inferType(node: Node, scope: Scope): Ltype {
                 if (common) return `${common}[]`;
                 err(node, `Array elements must all have the same type (got ${[...new Set(types)].join(" and ")})`);
             }
-            return `${types[0]}[]`;
+            return arrayTypeOf(types[0]) as Ltype;
         }
 
         case "ArrayNew":
@@ -876,6 +895,9 @@ function inferType(node: Node, scope: Scope): Ltype {
             const s = structName(recv);
             return (s && lookupStruct(s)?.methods.get(node.value!)?.returnType) || "unknown";
         }
+
+        case "CallExpr":
+            return fnTypeParts(String(inferType(node.children[0], scope)))?.ret as Ltype ?? "unknown";
 
         case "Call": {
             if (node.value!.includes(".")) {
@@ -1021,7 +1043,7 @@ function checkMapType(t: Ltype | undefined, at: Node) {
     if (!m) return;
     if (!MAP_KEY_TYPES.includes(m.key)) err(at, `A map's keys must be int, float, char, bool or string (not ${m.key}): keys are compared by value`);
     checkMapType(m.value, at);
-    if (t?.endsWith("[]")) checkMapType(t.slice(0, -2), at);
+    if (t?.endsWith("[]")) checkMapType(arrayElemType(t) as Ltype, at);
 }
 
 // the array in `node` may change length: stop checking constant indexes against its old size
@@ -1237,9 +1259,27 @@ export function validate(node: Node, scope: Scope) {
             ownedLocals = new Set()
             staleReason.clear()
             iterating = []
-            const fnScope = createScope(scope);
+            capturing = closures.get(node.value!);
+            let parentScope = scope;
+            const from = liftedFrom.get(node.value!);
+            if (from) {
+                // an inner function sees the outer function's variables it uses (Closure.ts)
+                const info = closures.get(from)!;
+                parentScope = createScope(scope);
+                for (const name of info.slots) {
+                    const t = info.types.get(name) ?? "unknown";
+                    if (t !== "unknown" && !capturable(t)) {
+                        err(node, `${node.value} uses ${name} (${t}) from ${from}: an inner function can only use numbers, bools, chars, strings, pointers and function values from outside it`);
+                    }
+                    define(parentScope, { name, kind: "var", type: t, isConst: info.consts.has(name),
+                                          structType: structName(t) });
+                    symScope.set(resolve(name, parentScope)!, parentScope);
+                }
+            }
+            const fnScope = createScope(parentScope);
             node.children.forEach(c => {
                 if (c.type === "Identifier") {
+                    noteCapture(c.value!, c.varType, false, node);
                     define(fnScope, {
                         name: c.value!,
                         kind: "param",
@@ -1250,6 +1290,7 @@ export function validate(node: Node, scope: Scope) {
                 }
             });
             node.children.forEach(c => validateStatement(c, fnScope));
+            capturing = undefined;
             break;
         }
 
@@ -1317,6 +1358,7 @@ export function validate(node: Node, scope: Scope) {
                 });
                 symScope.set(resolve(node.value!, scope)!, scope);
             }
+            if (scope !== programScope) noteCapture(node.value!, finalType, node.isConst ?? false, node);
             const declared = resolve(node.value!, scope)!;
             if (node.isConst) declared.isConst = true;   // globals are declared (by Declare.ts) before this runs
             if (scope === programScope) {
@@ -1458,6 +1500,27 @@ export function validate(node: Node, scope: Scope) {
             node.children.forEach(a => forgetSize(a, scope));   // the function may push to or pop from it
             checkArgs(node.value!, paramTypes.get(node.value!), node.children, scope);
             checkCall(node, node.children, scope);
+            // a bool prints as true / false (IR.ts calls print_bool)
+            if (node.value === "print" && node.children.length === 1 && inferType(node.children[0], scope) === "bool") node.printBool = true;
+            break;
+        }
+
+        case "CallExpr": {
+            // a call through any expression holding a function value: pair.0(x), this.callback(x)
+            const [callee, ...args] = node.children;
+            validate(callee, scope);
+            const t = inferType(callee, scope);
+            const fnType = fnTypeParts(String(t));
+            if (!fnType) {
+                if (t !== "unknown") err(node, `${node.value} is ${/^[aeiou]/.test(t) ? "an" : "a"} ${t}, not a function, so it can't be called`);
+                args.forEach(a => validate(a, scope));
+                break;
+            }
+            if (args.length !== fnType.params.length) err(node, `${node.value} expects ${fnType.params.length} args, got ${args.length}`);
+            args.forEach(a => validate(a, scope));
+            args.forEach(a => forgetSize(a, scope));
+            checkArgs(node.value!, fnType.params, args, scope);
+            checkCall(node, args, scope);
             break;
         }
 
@@ -1751,6 +1814,7 @@ export function validate(node: Node, scope: Scope) {
             });
             const loopVar = resolve(node.value!, forInScope)!;
             symScope.set(loopVar, forInScope);
+            noteCapture(node.value!, elemType, false, node);
             // the loop variable refers into the array (for arrays, structs and tuples)
             const over = new Set(rootsBehind(node.children[0], scope));
             const src = node.children[0].type === "Identifier" ? resolve(node.children[0].value!, scope) : undefined;

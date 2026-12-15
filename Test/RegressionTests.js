@@ -129,7 +129,7 @@ main() {
     print(r);
     return 0;
 }`,
-      expected: `1` },
+      expected: "true" },
     { name: "comparison lt",
       source: `main() {
     var x = 3;
@@ -138,7 +138,7 @@ main() {
     print(r);
     return 0;
 }`,
-      expected: `1` },
+      expected: "true" },
     { name: "comparison gt",
       source: `main() {
     var x = 5;
@@ -147,7 +147,7 @@ main() {
     print(r);
     return 0;
 }`,
-      expected: `1` },
+      expected: "true" },
     { name: "comparison neq",
       source: `main() {
     var x = 5;
@@ -156,7 +156,7 @@ main() {
     print(r);
     return 0;
 }`,
-      expected: `1` },
+      expected: "true" },
     { name: "function call",
       source: `function add(a, b) {
     return a + b;
@@ -1231,31 +1231,31 @@ main() {
       expected: `7` },
     { name: "bool: true literal",
       source: `main() { var bool b = true; print(b); return 0; }`,
-      expected: `1` },
+      expected: "true" },
     { name: "bool: false literal",
       source: `main() { var bool b = false; print(b); return 0; }`,
-      expected: `0` },
+      expected: "false" },
     { name: "bool: and both true",
       source: `main() { var bool a = true; var bool b = true; print(a && b); return 0; }`,
-      expected: `1` },
+      expected: "true" },
     { name: "bool: and one false",
       source: `main() { var bool a = true; var bool b = false; print(a && b); return 0; }`,
-      expected: `0` },
+      expected: "false" },
     { name: "bool: or both false",
       source: `main() { var bool a = false; var bool b = false; print(a || b); return 0; }`,
-      expected: `0` },
+      expected: "false" },
     { name: "bool: or one true",
       source: `main() { var bool a = false; var bool b = true; print(a || b); return 0; }`,
-      expected: `1` },
+      expected: "true" },
     { name: "bool: not true",
       source: `main() { var bool b = true; var bool r = !b; print(r); return 0; }`,
-      expected: `0` },
+      expected: "false" },
     { name: "bool: not false",
       source: `main() { var bool b = false; var bool r = !b; print(r); return 0; }`,
-      expected: `1` },
+      expected: "true" },
     { name: "bool: comparison returns bool",
       source: `main() { var bool b = 5 > 3; print(b); return 0; }`,
-      expected: `1` },
+      expected: "true" },
     { name: "bool: in if condition",
       source: `main() { var bool b = true; if (b) { print(1); } return 0; }`,
       expected: `1` },
@@ -1264,13 +1264,13 @@ main() {
       expected: `3` },
     { name: "bool: short-circuit && stops early",
       source: `main() { var int x = 0; var bool r = false && (x == 1); print(r); return 0; }`,
-      expected: `0` },
+      expected: "false" },
     { name: "bool: short-circuit || stops early",
       source: `main() { var int x = 0; var bool r = true || (x == 1); print(r); return 0; }`,
-      expected: `1` },
+      expected: "true" },
     { name: "bool: chained && and ||",
       source: `main() { var bool r = true && false || true; print(r); return 0; }`,
-      expected: `1` },
+      expected: "true" },
     { name: "float: literal",
       source: `main() { var float x = 3.14; print(x); return 0; }`,
       expected: `3.14` },
@@ -1288,13 +1288,13 @@ main() {
       expected: `3.5` },
     { name: "float: comparison lt true",
       source: `main() { var float x = 1.5; var float y = 2.5; print(x < y); return 0; }`,
-      expected: `1` },
+      expected: "true" },
     { name: "float: comparison gt false",
       source: `main() { var float x = 1.5; var float y = 2.5; print(x > y); return 0; }`,
-      expected: `0` },
+      expected: "false" },
     { name: "float: equality true",
       source: `main() { var float x = 1.5; var float y = 1.5; print(x == y); return 0; }`,
-      expected: `1` },
+      expected: "true" },
     { name: "float: negation",
       source: `main() { var float x = 3.5; var float y = -x; print(y); return 0; }`,
       expected: `-3.5` },

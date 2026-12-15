@@ -8,9 +8,18 @@ output
 *.o
 !Typescript/runtime/graphics.o
 
-# the L runtime, built from Typescript/runtime/lrt.c on first compile (covered by *.o above),
-# and its temporary file if a build is interrupted
-Typescript/runtime/lrt.o.*.tmp
+# the L runtimes, built from Typescript/runtime/*.c on first compile (covered by *.o above),
+# and their temporary files if a build is interrupted
+Typescript/runtime/*.o.*.tmp
+
+# a binary compiled with the output name 'main'
+/main
+
+# scratch programs for trying things out
+/Test/WeJustMessinAroundNow/
+
+# graphify knowledge-graph output
+graphify-out/
 
 # local experiments (a mock-up kernel); the OS itself lives in its own repo (apollOS)
 /examples/
